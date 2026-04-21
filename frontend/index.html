@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice AI Agent</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+           background: #0f0f13; color: #e8e8f0; min-height: 100vh;
+           display: flex; flex-direction: column; align-items: center; }
+    header { width: 100%; padding: 1rem 2rem; background: #1a1a24;
+             border-bottom: 1px solid #2a2a38; display: flex; align-items: center; gap: 1rem; }
+    header h1 { font-size: 1.25rem; font-weight: 600; }
+    #status-dot { width: 10px; height: 10px; border-radius: 50%; background: #555; transition: background .3s; }
+    #status-dot.connected { background: #22c55e; }
+    #status-dot.recording { background: #ef4444; animation: pulse 1s infinite; }
+    @keyframes pulse { 0%,100% { opacity:1 } 50% { opacity:.4 } }
+    #status-text { font-size: .85rem; color: #888; }
+
+    main { width: 100%; max-width: 720px; padding: 1.5rem; flex: 1;
+           display: flex; flex-direction: column; gap: 1rem; }
+
+    #conversation { flex: 1; overflow-y: auto; display: flex; flex-direction: column;
+                    gap: .75rem; min-height: 300px; max-height: 60vh; padding-right: .5rem; }
+    .msg { padding: .75rem 1rem; border-radius: 12px; max-width: 88%; line-height: 1.5;
+           font-size: .95rem; word-break: break-word; }
+    .msg.user   { background: #2563eb; align-self: flex-end; border-radius: 12px 12px 2px 12px; }
+    .msg.agent  { background: #1e1e2e; border: 1px solid #2a2a38;
+                  align-self: flex-start; border-radius: 12px 12px 12px 2px; }
+    .msg.system { background: transparent; border: none; color: #666;
+                  font-size: .8rem; align-self: center; }
+    .msg .tools { font-size: .75rem; color: #888; margin-top: .4rem; }
+
+    #controls { display: flex; flex-direction: column; gap: .75rem; }
+    #hold-btn { width: 100%; padding: 1rem; border-radius: 12px; border: none; cursor: pointer;
+                font-size: 1rem; font-weight: 600; background: #2563eb; color: white;
+                transition: background .2s, transform .1s; user-select: none; }
+    #hold-btn:hover { background: #1d4ed8; }
+    #hold-btn.recording { background: #dc2626; }
+    #hold-btn:active { transform: scale(.97); }
+
+    #text-row { display: flex; gap: .5rem; }
+    #text-input { flex: 1; padding: .65rem 1rem; border-radius: 8px; border: 1px solid #2a2a38;
+                  background: #1a1a24; color: #e8e8f0; font-size: .95rem; }
+    #text-input:focus { outline: none; border-color: #2563eb; }
+    #send-btn { padding: .65rem 1.25rem; border-radius: 8px; border: none; cursor: pointer;
+                background: #2563eb; color: white; font-size: .9rem; }
+    #send-btn:hover { background: #1d4ed8; }
+
+    #thinking { display: none; color: #888; font-size: .85rem; font-style: italic;
+                padding: .5rem; text-align: center; }
+  </style>
+</head>
+<body>
+<header>
+  <div id="status-dot"></div>
+  <h1>Voice AI Agent</h1>
+  <span id="status-text">Connecting…</span>
+</header>
+
+<main>
+  <div id="conversation"></div>
+  <div id="thinking">Agent is thinking…</div>
+
+  <div id="controls">
+    <button id="hold-btn">🎙 Hold to speak</button>
+    <div id="text-row">
+      <input id="text-input" type="text" placeholder="Or type a message…" />
+      <button id="send-btn">Send</button>
+    </div>
+  </div>
+</main>
+
+<script>
+  const WS_URL = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+
+  let ws, mediaRecorder, audioChunks = [], sessionId = null;
+
+  // ── WebSocket setup ──────────────────────────────────────────────────────
+  function connect() {
+    ws = new WebSocket(WS_URL);
+    ws.onopen = () => setStatus("connected", "Connected");
+
+    ws.onmessage = async (evt) => {
+      const msg = JSON.parse(evt.data);
+      switch (msg.type) {
+        case "connected":
+          sessionId = msg.session_id;
+          addMsg("system", `Session: ${sessionId.slice(0,8)}…`);
+          break;
+        case "transcript":
+          addMsg("user", msg.text);
+          break;
+        case "thinking":
+          document.getElementById("thinking").style.display = "block";
+          break;
+        case "response":
+          document.getElementById("thinking").style.display = "none";
+          const toolsHtml = msg.tools_used?.length
+            ? `<div class="tools">🔧 Tools used: ${msg.tools_used.join(", ")}</div>` : "";
+          addMsg("agent", msg.text + toolsHtml);
+          break;
+        case "audio":
+          await playAudio(msg.data, msg.format || "mp3");
+          break;
+        case "error":
+          document.getElementById("thinking").style.display = "none";
+          addMsg("system", `⚠ ${msg.message}`);
+          break;
+        case "pong": break;
+      }
+    };
+
+    ws.onclose = () => {
+      setStatus("", "Disconnected — reconnecting…");
+      setTimeout(connect, 2000);
+    };
+
+    ws.onerror = () => ws.close();
+
+    // Keepalive ping
+    setInterval(() => ws?.readyState === 1 && ws.send(JSON.stringify({type:"ping"})), 25000);
+  }
+
+  // ── Audio recording ──────────────────────────────────────────────────────
+  const holdBtn = document.getElementById("hold-btn");
+
+  holdBtn.addEventListener("mousedown",  startRecording);
+  holdBtn.addEventListener("touchstart", e => { e.preventDefault(); startRecording(); });
+  holdBtn.addEventListener("mouseup",    stopRecording);
+  holdBtn.addEventListener("mouseleave", stopRecording);
+  holdBtn.addEventListener("touchend",   stopRecording);
+
+  async function startRecording() {
+    if (mediaRecorder?.state === "recording") return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunks = [];
+      mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
+      mediaRecorder.ondataavailable = e => e.data.size > 0 && audioChunks.push(e.data);
+      mediaRecorder.onstop = sendAudio;
+      mediaRecorder.start(250);
+      holdBtn.textContent = "🔴 Recording…";
+      holdBtn.classList.add("recording");
+      setStatus("recording", "Recording");
+    } catch (err) {
+      addMsg("system", `Microphone error: ${err.message}`);
+    }
+  }
+
+  function stopRecording() {
+    if (mediaRecorder?.state === "recording") {
+      mediaRecorder.stop();
+      mediaRecorder.stream.getTracks().forEach(t => t.stop());
+      holdBtn.textContent = "🎙 Hold to speak";
+      holdBtn.classList.remove("recording");
+      setStatus("connected", "Connected");
+    }
+  }
+
+  function sendAudio() {
+    if (!audioChunks.length || ws?.readyState !== 1) return;
+    const blob = new Blob(audioChunks, { type: "audio/webm" });
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const b64 = reader.result.split(",")[1];
+      ws.send(JSON.stringify({ type: "audio", data: b64, mime: "audio/webm" }));
+    };
+    reader.readAsDataURL(blob);
+  }
+
+  // ── Text input ────────────────────────────────────────────────────────────
+  document.getElementById("send-btn").onclick = sendText;
+  document.getElementById("text-input").addEventListener("keydown", e => {
+    if (e.key === "Enter") sendText();
+  });
+
+  function sendText() {
+    const input = document.getElementById("text-input");
+    const text = input.value.trim();
+    if (!text || ws?.readyState !== 1) return;
+    ws.send(JSON.stringify({ type: "text", text }));
+    addMsg("user", text);
+    input.value = "";
+  }
+
+  // ── Audio playback ────────────────────────────────────────────────────────
+  async function playAudio(b64, format) {
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    const blob = new Blob([bytes], { type: `audio/${format}` });
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.onended = () => URL.revokeObjectURL(url);
+    await audio.play().catch(() => {});
+  }
+
+  // ── Helpers ───────────────────────────────────────────────────────────────
+  function addMsg(role, html) {
+    const div = document.createElement("div");
+    div.className = `msg ${role}`;
+    div.innerHTML = html;
+    const conv = document.getElementById("conversation");
+    conv.appendChild(div);
+    conv.scrollTop = conv.scrollHeight;
+  }
+
+  function setStatus(cls, text) {
+    const dot = document.getElementById("status-dot");
+    dot.className = cls;
+    document.getElementById("status-text").textContent = text;
+  }
+
+  connect();
+</script>
+</body>
+</html>
